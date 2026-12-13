@@ -48,7 +48,7 @@ pip install -r requirements.txt
 # 1회 수집 (실서버)
 python server_monitor.py --once
 
-# 실시간 갱신 (5초 간격)
+# 실시간 갱신 (5초 간격 폴링: 매 갱신마다 재수집, 직전 갱신 이후 새로 발견된 행에 (신규) 표시)
 python server_monitor.py --watch 5
 
 # 해킹 탐지 데모 (가상 시나리오)
@@ -77,7 +77,7 @@ Windows 콘솔 한글 깨짐 방지: `python -X utf8 server_monitor.py ...`
 |---|---|---|
 | 로그인 사용자 | psutil.users() → 없으면 `quser` | psutil.users() → 없으면 `who` |
 | 프로세스/명령줄 | psutil → PowerShell `Win32_Process` | psutil → `ps -eo user,comm,args` |
-| 검색·명령 히스토리 | `%APPDATA%\...\PSReadLine\ConsoleHost_history.txt` | `~/.bash_history`, `~/.zsh_history` |
+| 검색·명령 히스토리 | `%APPDATA%\...\PSReadLine\ConsoleHost_history.txt` (실행시각은 PowerShell Operational 4104 로그와 대조, 기록이 있을 때만) | `~/.bash_history`, `~/.zsh_history` (`#epoch` 주석·zsh 확장형 시각 파싱) |
 | cmd 대화형 명령 | cmd가 속한 콘솔 버퍼를 읽어 프롬프트 줄(`>명령`) 추출 (유형: 콘솔(cmd)) | - (Linux는 셸 히스토리로 수집) |
 | 네트워크 연결 | psutil `net_connections` (ESTABLISHED) | psutil / `ss -tnp` |
 | 파일 전송 | curl/wget/scp/Invoke-WebRequest/BITS/certutil 등 명령 패턴 + 프로세스 | 동일 |
@@ -99,7 +99,18 @@ Windows 콘솔 한글 깨짐 방지: `python -X utf8 server_monitor.py ...`
    실제 운영에서는 Linux auditd(`auditctl -a always,exit -F arch=b64 -S execve`),
    Windows Sysmon(프로세스 생성 이벤트 1번/Sysmon, 보안 이벤트 4688)을 연동하면
    삭제·조작이 불가능한 실시간 로그를 받을 수 있습니다.
-3. 히스토리 파일 줄에는 시각이 없어 수집 시각으로 표시합니다(순서는 파일 순서).
+3. **실시간 방식의 한계**: `--watch`는 이벤트 통지가 아닌 폴링입니다. 지정 간격마다
+   전체를 다시 수집하므로, 간격 사이에 끝나고 사라진 단명 명령/프로세스는 놓칠 수 있습니다.
+   히스토리는 **실제 실행시각이 별도 기록에서 확인될 때만** 그 시각을 표시합니다
+   (PowerShell 4104 스크립트 블록 로그, bash `#epoch` 주석, zsh 확장형 타임스탬프).
+   확인할 수 없는 과거 기록은 수집 시각으로 대체하지 않고 "시각없음"으로 표시합니다.
+   PSReadLine 히스토리 파일 자체에는 시각이 없어, 로그 보존기간이 지난 기록이나
+   4104에 남지 않은 대화형 명령은 실제 시각을 복구할 수 없습니다
+   (이 PC에서 대화형·단순 실행 명령은 4104에 남지 않는 것을 확인했습니다).
+   과거 기록이 매 갱신마다 다시 보일 수 있는 점은 아래와 같이 구분합니다.
+   첫 갱신은 "(기준 기록)"으로 표시하고,
+   이후 갱신에서는 새로 발견된 행에만 `(신규)`를 붙입니다. 진짜 이벤트 기반 실시간 수집은
+   아래 2번의 auditd/Sysmon 연동이 필요합니다.
 4. 규칙 기반 탐지는 오탐/미탐이 있으므로, 의심 건은 원본 로그와 대조하는 절차가 필요합니다.
 5. **cmd 내장 명령 수집 방식**: `dir`, `cd`, `type` 등은 cmd.exe 내부에서 처리되어
    히스토리 파일도 프로세스 생성 이벤트도 남지 않습니다. 그래서 이 프로그램은 cmd 콘솔

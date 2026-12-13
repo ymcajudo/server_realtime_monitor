@@ -30,6 +30,7 @@ import subprocess
 import sys
 import time
 import unicodedata
+from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -112,6 +113,7 @@ class Activity:
     level: str         # CRITICAL / HIGH / MEDIUM / LOW
     category: str
     reason: str
+    is_new: bool = False  # watch 모드에서 직전 갱신 이후 새로 발견된 항목
 
     @property
     def verdict(self) -> str:
@@ -132,9 +134,9 @@ def make_activity(ts, user, kind, content) -> Activity:
 
 
 # ---------------------------------------------------------------- 수집: 사용자
-def run_capture(args: list[str]) -> str:
+def run_capture(args: list[str], timeout: int = 8) -> str:
     try:
-        r = subprocess.run(args, capture_output=True, text=True, timeout=8, errors="replace")
+        r = subprocess.run(args, capture_output=True, text=True, timeout=timeout, errors="replace")
         return r.stdout or ""
     except Exception:
         return ""
@@ -236,29 +238,132 @@ def collect_network() -> list[tuple[str, str, str]]:
 
 
 # ---------------------------------------------------------------- 수집: 히스토리
-def collect_history(limit: int = 25) -> list[tuple[str, str, str]]:
-    """(사용자, 종류, 명령어) - PowerShell PSReadLine / bash / zsh 히스토리"""
-    results: list[tuple[str, str, str]] = []
+# 히스토리 줄 자체에는 실행시각이 없는 경우가 많다(PSReadLine, bash 기본값).
+# 그래서 실제 실행시각은 별도 기록에서 대조한다:
+#  - PowerShell: Operational 로그 4104(스크립트 블록 로그)의 이벤트 시각
+#  - bash: HISTTIMEFORMAT으로 남는 "#<epoch>" 주석 줄
+#  - zsh: 확장 히스토리 ": <epoch>:<경과>;<명령>"
+# 대조할 기록이 없으면 실제 시각은 None(표에서는 "시각없음")으로 두고,
+# 수집/불러온 시각으로 절대 대체하지 않는다.
+UNKNOWN_TIME = "시각없음"
+
+
+def _fmt_dt(dt: datetime | None) -> str | None:
+    return dt.strftime("%m-%d %H:%M:%S") if dt else None
+
+
+def _norm_cmd(s: str) -> str:
+    return " ".join(str(s).split()).strip()
+
+
+_PS_EVENT_CACHE: tuple[float, dict[str, list[datetime]]] = (0.0, {})
+
+
+def _ps_scriptblock_times() -> dict[str, list[datetime]]:
+    """PowerShell Operational 4104 이벤트에서 명령 -> 실제 실행시각 목록 (10초 캐시)"""
+    global _PS_EVENT_CACHE
+    ts, cached = _PS_EVENT_CACHE
+    if cached and time.monotonic() - ts < 10:
+        return cached
+    script = (
+        "$ev = Get-WinEvent -FilterHashtable @{LogName='Microsoft-Windows-PowerShell/Operational'; Id=4104} "
+        "-MaxEvents 1000 -ErrorAction SilentlyContinue\n"
+        "foreach ($e in $ev) {\n"
+        "  $t = $e.TimeCreated.ToString('yyyy-MM-ddTHH:mm:ss')\n"
+        "  if ($e.Properties[1].Value -ne 1) { continue }\n"  # MessageTotal==1 (단일 조각)만
+        "  $txt = ($e.Properties[2].Value -replace \"`r`n\", ' ' -replace \"`n\", ' ' -replace \"`t\", ' ').Trim()\n"
+        "  if ($txt) { \"$t`t$txt\" }\n"
+        "}\n"
+    )
+    raw = run_capture(["powershell", "-NoProfile", "-Command", script], timeout=25)
+    result: dict[str, list[datetime]] = {}
+    for line in raw.splitlines():
+        parts = line.split("\t", 1)
+        if len(parts) != 2:
+            continue
+        try:
+            dt = datetime.strptime(parts[0].strip(), "%Y-%m-%dT%H:%M:%S")
+        except ValueError:
+            continue
+        key = _norm_cmd(parts[1])
+        if key:
+            result.setdefault(key, []).append(dt)
+    for v in result.values():
+        v.sort()
+    _PS_EVENT_CACHE = (time.monotonic(), result)
+    return result
+
+
+def _parse_shell_history(path: Path) -> list[tuple[str, datetime | None]]:
+    """bash(#epoch 주석) / zsh(: epoch;cmd 확장형) 히스토리 파싱 -> (명령, 실제시각|None)"""
+    entries: list[tuple[str, datetime | None]] = []
+    pending: datetime | None = None
+
+    def to_dt(epoch: int) -> datetime | None:
+        try:
+            return datetime.fromtimestamp(epoch)
+        except (OverflowError, OSError, ValueError):
+            return None
+
+    for raw in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+        line = raw.rstrip()
+        if re.fullmatch(r"#\d{9,}", line.strip()):
+            pending = to_dt(int(line.strip()[1:]))
+            continue
+        m = re.match(r": (\d{9,}):\d+;(.*)$", line)
+        if m:
+            entries.append((m.group(2), to_dt(int(m.group(1)))))
+            pending = None
+            continue
+        if line.strip():
+            entries.append((line, pending))
+            pending = None
+    return entries
+
+
+def collect_history(limit: int = 25) -> list[tuple[str, str, str, str | None]]:
+    """(사용자, 종류, 명령어, 실제실행시각|None) - 시각이 확인 안 되면 None"""
+    results: list[tuple[str, str, str, str | None]] = []
     home = Path.home()
-    candidates: list[tuple[str, Path]] = []
-    if platform.system() == "Windows":
-        appdata = os.environ.get("APPDATA", "")
-        candidates.append(("PowerShell 히스토리",
-                           Path(appdata) / "Microsoft/Windows/PowerShell/PSReadLine/ConsoleHost_history.txt"))
+    is_win = platform.system() == "Windows"
+    if is_win:
+        candidates: list[tuple[str, Path]] = [
+            ("PowerShell 히스토리", Path(os.environ.get("APPDATA", ""))
+             / "Microsoft/Windows/PowerShell/PSReadLine/ConsoleHost_history.txt")]
     else:
-        candidates += [("bash 히스토리", home / ".bash_history"),
-                       ("zsh 히스토리", home / ".zsh_history"),
-                       ("Python 히스토리", home / ".python_history")]
+        candidates = [("bash 히스토리", home / ".bash_history"),
+                      ("zsh 히스토리", home / ".zsh_history"),
+                      ("Python 히스토리", home / ".python_history")]
         for h in sorted(Path("/home").glob("*/.bash_history")) if Path("/home").exists() else []:
             candidates.append((f"{h.parent.name} bash", h))
 
     me = os.environ.get("USERNAME") or os.environ.get("USER") or "unknown"
+
+    # PowerShell은 실제시각을 이벤트 로그에서 대조한다 (명령별 큐: 같은 명령 반복 시 순서대로)
+    ps_queues: dict[str, list[datetime]] = {}
+    if is_win:
+        try:
+            ps_queues = {k: list(v) for k, v in _ps_scriptblock_times().items()}
+        except Exception:
+            ps_queues = {}
+
     for label, path in candidates:
         try:
-            if path.is_file():
-                lines = [ln.rstrip() for ln in path.read_text(encoding="utf-8", errors="ignore").splitlines() if ln.strip()]
-                for ln in lines[-limit:]:
-                    results.append((me, label, ln))
+            if not path.is_file():
+                continue
+            if is_win or label == "Python 히스토리":
+                entries: list[tuple[str, datetime | None]] = []
+                for ln in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    if not ln.strip():
+                        continue
+                    actual = None
+                    if is_win and ps_queues.get(_norm_cmd(ln)):
+                        actual = ps_queues[_norm_cmd(ln)].pop(0)
+                    entries.append((ln.rstrip(), actual))
+            else:
+                entries = _parse_shell_history(path)
+            for cmd, actual in entries[-limit:]:
+                results.append((me, label, cmd, _fmt_dt(actual)))
         except Exception:
             continue
     return results
@@ -405,7 +510,7 @@ LEVEL_ORDER = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3}
 
 
 def build_real() -> tuple[list[Session], list[Activity]]:
-    now = datetime.now().strftime("%H:%M:%S")
+    now = datetime.now().strftime("%m-%d %H:%M:%S")  # 프로세스/네트워크는 관찰 시각이 곧 기록 시각
     users = collect_users()
     procs = collect_processes()
     by_user: dict[str, list[str]] = {}
@@ -416,15 +521,16 @@ def build_real() -> tuple[list[Session], list[Activity]]:
         s.processes = seen[:6]
 
     activities: list[Activity] = []
-    for user, label, cmd in collect_history():
+    for user, label, cmd, actual_time in collect_history():
         kind = "파일전송" if is_file_transfer(cmd) else "검색/히스토리"
-        activities.append(make_activity(now, user, kind, cmd))
+        # 실제 실행시각을 확인한 경우만 그 시각을, 아니면 수집 시각으로 속이지 않고 UNKNOWN_TIME
+        activities.append(make_activity(actual_time or UNKNOWN_TIME, user, kind, cmd))
     # cmd.exe 대화형 명령 (히스토리 파일이 없어 콘솔 화면에서 수집)
     seen_console: set[tuple[str, str]] = {(a.user, a.content) for a in activities}
     for user, cmd in collect_console_cmds():
         if (user, cmd) not in seen_console:
             kind = "파일전송" if is_file_transfer(cmd) else "콘솔(cmd)"
-            activities.append(make_activity(now, user, kind, cmd))
+            activities.append(make_activity(UNKNOWN_TIME, user, kind, cmd))
             seen_console.add((user, cmd))
     for user, name, cmd in procs:
         level, _, _ = classify(cmd)
@@ -433,7 +539,7 @@ def build_real() -> tuple[list[Session], list[Activity]]:
                 activities.append(make_activity(now, user, "프로세스", f"{name} {cmd}"))
     for user, name, remote in collect_network():
         activities.append(make_activity(now, user, "네트워크", f"{name} -> {remote} 연결 중"))
-    activities.sort(key=lambda a: (LEVEL_ORDER.get(a.level, 9), a.time))
+    activities.sort(key=lambda a: (LEVEL_ORDER.get(a.level, 9), a.time == UNKNOWN_TIME, a.time))
     return users, activities
 
 
@@ -475,14 +581,38 @@ def build_demo() -> tuple[list[Session], list[Activity]]:
 
 
 # ---------------------------------------------------------------- 출력
-def render(users: list[Session], activities: list[Activity], demo: bool, color: bool) -> None:
+def _activity_key(a: Activity) -> tuple[str, str, str]:
+    return (a.user, a.kind, a.content)
+
+
+def mark_new_activities(activities: list[Activity], prev: Counter) -> tuple[Counter, int]:
+    """직전 갱신 대비 새로 늘어난 항목에 is_new 표시. 중복 명령은 개수(Counter)로 비교한다.
+    반환: (현재 기준 Counter, 신규 건수)"""
+    current: Counter = Counter(_activity_key(a) for a in activities)
+    surplus = current - prev
+    new_count = 0
+    for a in activities:
+        k = _activity_key(a)
+        if surplus.get(k, 0) > 0:
+            a.is_new = True
+            surplus[k] -= 1
+            new_count += 1
+        else:
+            a.is_new = False
+    return current, new_count
+
+
+def render(users: list[Session], activities: list[Activity], demo: bool, color: bool,
+           refresh: int = 0, new_count: int = 0) -> None:
     os_name = platform.system()
     print("=" * 100)
     print(f" 서버 실시간 행위 점검  |  호스트: {socket.gethostname()}  |  OS: {os_name} {platform.release()}"
           f"  |  점검시각: {datetime.now():%Y-%m-%d %H:%M:%S}  |  모드: {'데모(가상 시나리오)' if demo else '실서버 수집'}")
     bad = sum(1 for a in activities if a.level in ("CRITICAL", "HIGH"))
     print(f" 접속 사용자 {len(users)}명  |  수집 활동 {len(activities)}건  |  해킹 의심/주의 {bad}건"
-          f"  |  수집원: psutil={'사용' if psutil else '없음(표준수집)'}")
+          f"  |  수집원: psutil={'사용' if psutil else '없음(표준수집)'}"
+          + (f"  |  갱신 #{refresh} 신규 {new_count}건" if refresh > 1 else
+             "  |  갱신 #1 (기준 기록)" if refresh == 1 else ""))
     print("=" * 100)
 
     print("\n[1] 현재 접속 사용자 현황")
@@ -492,7 +622,8 @@ def render(users: list[Session], activities: list[Activity], demo: bool, color: 
 
     print("\n[2] 실시간 활동 (명령어 / 검색/히스토리 / 파일 전송 / 네트워크) - 위험도 순 정렬")
     print_table(["시간", "사용자", "유형", "내용", "위험도", "판정"],
-                [[a.time, a.user, a.kind, a.content, a.level, a.verdict] for a in activities], color=color)
+                [[a.time, a.user, a.kind, a.content, a.level,
+                  a.verdict + (" (신규)" if a.is_new else "")] for a in activities], color=color)
 
     vuln = [a for a in activities if a.level != "LOW"]
     print(f"\n[3] 해킹 관련 의심 행위 상세 ({len(vuln)}건) - 빨강=해킹 의심, 노랑=주의/확인필요)")
@@ -502,6 +633,7 @@ def render(users: list[Session], activities: list[Activity], demo: bool, color: 
     else:
         print("  의심 행위 없음")
     print("\n※ 실제 서버에서는 관리자/root 권한으로 실행해야 타 사용자 히스토리/프로세스까지 수집됩니다.")
+    print("※ 히스토리는 실제 실행시각이 기록/로그에서 확인될 때만 그 시각을 표시하고, 확인할 수 없는 과거 기록은 '시각없음'으로 표시합니다(불러온 시각으로 대체하지 않음). watch 모드에서는 이전 갱신 이후 새로 발견된 행에만 (신규)라고 표시합니다.")
 
 
 def write_html(users: list[Session], activities: list[Activity], demo: bool, path: Path) -> None:
@@ -538,21 +670,36 @@ def main() -> int:
         i = sys.argv.index("--scrape-console")
         return _scrape_console_main(int(sys.argv[i + 1]))
     try:
-        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace", line_buffering=True)
     except Exception:
         pass
     ap = argparse.ArgumentParser(description="서버 로그인 사용자 행위 실시간 점검 (샘플)")
     ap.add_argument("--once", action="store_true", help="1회 수집 (기본값, --watch 없음)")
     ap.add_argument("--demo", action="store_true", help="가상 시나리오로 탐지 결과 표시")
-    ap.add_argument("--watch", type=int, metavar="SEC", help="SEC초 간격으로 실시간 갱신")
+    ap.add_argument("--watch", type=int, metavar="SEC", help="SEC초 간격 폴링 갱신 (새로 발견된 행에 (신규) 표시)")
     ap.add_argument("--html", type=str, metavar="PATH", help="HTML 리포트 저장 경로")
     ap.add_argument("--no-color", action="store_true")
     args = ap.parse_args()
     color = sys.stdout.isatty() and not args.no_color
 
+    prev_counter: Counter = Counter()
+    refresh = 0
     while True:
         users, activities = build_demo() if args.demo else build_real()
-        render(users, activities, demo=args.demo, color=color)
+        refresh += 1
+        new_count = 0
+        if args.watch and not args.demo:
+            if refresh == 1:
+                prev_counter = Counter(_activity_key(a) for a in activities)  # 기준 기록
+            else:
+                prev_counter, new_count = mark_new_activities(activities, prev_counter)
+                # cmd 콘솔 명령은 화면에 나타난 직후 수집되므로 신규 발견 시각을 실행 추정 시각으로 쓴다.
+                # (히스토리 backlog는 실제시각을 로그에서 확인한 경우만 표시하고 나머지는 UNKNOWN_TIME 유지)
+                for a in activities:
+                    if a.is_new and a.kind == "콘솔(cmd)" and a.time == UNKNOWN_TIME:
+                        a.time = datetime.now().strftime("%m-%d %H:%M:%S")
+        render(users, activities, demo=args.demo, color=color,
+               refresh=refresh if args.watch else 0, new_count=new_count)
         if args.html:
             write_html(users, activities, args.demo, Path(args.html))
         if not args.watch:
